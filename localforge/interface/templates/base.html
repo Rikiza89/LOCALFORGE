@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LocalForge</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body>
+  <div class="app-layout">
+    <!-- ヘッダーバー -->
+    <header class="header-bar">
+      <div class="header-logo">
+        <span class="logo-diamond">◆</span>
+        <span class="logo-text">LocalForge</span>
+      </div>
+      <div class="header-controls">
+        <select id="model-selector" class="model-select" title="使用するOllamaモデル">
+          <option value="">モデル読み込み中...</option>
+        </select>
+        <span class="project-path" id="project-path">プロジェクト未選択</span>
+        <button class="btn btn-secondary" id="open-project-btn" title="フォルダを開く">
+          📁 フォルダを開く
+        </button>
+        <button class="btn btn-danger" id="global-stop-btn" style="display:none" title="生成を停止">
+          ⏹ 停止
+        </button>
+      </div>
+    </header>
+
+    <!-- モードタブバー -->
+    <nav class="tab-bar">
+      <button class="tab-btn active" data-tab="generate" id="tab-generate">Generate</button>
+      <button class="tab-btn" data-tab="resume" id="tab-resume">Resume</button>
+      <button class="tab-btn" data-tab="explain" id="tab-explain">Explain</button>
+    </nav>
+
+    <!-- ファイルツリー（左サイドバー） -->
+    <aside class="file-tree-panel">
+      <div class="panel-header">
+        <span>ファイルツリー</span>
+        <button class="icon-btn" id="refresh-tree-btn" title="ツリーを更新">↻</button>
+      </div>
+      <div class="file-tree-container" id="file-tree">
+        <div class="empty-state">フォルダを開いてください</div>
+      </div>
+    </aside>
+
+    <!-- メインワークスペース -->
+    <main class="main-workspace">
+      <!-- ブロックアラート -->
+      <div id="alert-container"></div>
+
+      <!-- Generateタブ -->
+      <div class="tab-content active" id="tab-content-generate">
+        {% include "partials/plan_viewer.html" %}
+      </div>
+
+      <!-- Resumeタブ -->
+      <div class="tab-content" id="tab-content-resume">
+        {% include "partials/resume_panel.html" %}
+      </div>
+
+      <!-- Explainタブ -->
+      <div class="tab-content" id="tab-content-explain">
+        {% include "partials/report_viewer.html" %}
+      </div>
+    </main>
+
+    <!-- コンテキストパネル（右サイドバー） -->
+    <aside class="context-panel">
+      <div class="panel-header">コンテキスト</div>
+      <div class="context-section">
+        <div class="section-label">context.md</div>
+        <pre class="context-content" id="context-md-content">—</pre>
+      </div>
+      <div class="context-section">
+        <div class="section-label">ProjectIndex</div>
+        <div class="index-summary" id="index-summary">
+          <div class="empty-state">未インデックス</div>
+        </div>
+      </div>
+      <div class="context-section">
+        <div class="section-label">Git ログ</div>
+        <div class="git-log" id="git-log-list">
+          <div class="empty-state">—</div>
+        </div>
+      </div>
+
+      <!-- CPU スレッドマネージャー -->
+      <div class="context-section">
+        <div class="section-label">CPU スレッド</div>
+        <div id="cpu-thread-panel">
+          <div class="cpu-thread-info">
+            <span id="cpu-core-label" class="text-muted">— コア</span>
+            <span id="cpu-thread-badge" class="cpu-thread-badge">自動</span>
+          </div>
+          <input type="range" id="cpu-thread-slider" class="cpu-slider"
+                 min="1" max="8" value="4" title="スレッド数を調整">
+          <div class="cpu-slider-meta">
+            <span class="text-muted">1</span>
+            <span id="cpu-slider-value" class="font-mono" style="font-size:11px;">— スレッド</span>
+            <span id="cpu-max-label" class="text-muted">8</span>
+          </div>
+          <div class="cpu-thread-actions">
+            <button class="btn btn-primary btn-sm" id="cpu-apply-btn">適用</button>
+            <button class="btn btn-secondary btn-sm" id="cpu-auto-btn">自動に戻す</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ステータスバー -->
+    <footer class="status-bar">
+      <span class="status-message" id="status-message">待機中</span>
+      <span class="status-tokens" id="status-tokens"></span>
+      <span class="status-git" id="status-git"></span>
+      <span class="status-port">:7331</span>
+    </footer>
+  </div>
+
+  <!-- Ollamaライブ出力パネル（固定位置オーバーレイ、右端） -->
+  <div id="ollama-panel" class="ollama-panel collapsed">
+    <button id="ollama-panel-toggle" class="ollama-panel-tab" title="Ollamaライブ出力を開く/閉じる">
+      <span class="ollama-stream-dot"></span>
+      <span class="ollama-tab-label">Ollama</span>
+    </button>
+    <div class="ollama-panel-body">
+      <div class="ollama-panel-header">
+        <span class="ollama-panel-title">Ollamaライブ出力</span>
+        <div class="ollama-panel-actions">
+          <button id="ollama-thinking-toggle" class="btn btn-secondary btn-sm" title="思考トークンを表示">思考を表示</button>
+          <button id="ollama-clear-btn" class="btn btn-secondary btn-sm" title="クリア">クリア</button>
+        </div>
+      </div>
+      <div id="ollama-output-normal" class="ollama-output"></div>
+      <div id="ollama-output-thinking" class="ollama-output ollama-thinking hidden">
+        <div class="ollama-thinking-label">— 思考トークン —</div>
+        <div id="ollama-thinking-content"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ファイル内容モーダル -->
+  <div class="modal-overlay" id="file-modal" style="display:none;">
+    <div class="modal">
+      <div class="modal-header">
+        <span id="modal-title">ファイル内容</span>
+        <button class="modal-close" id="modal-close">✕</button>
+      </div>
+      <div class="modal-content" id="modal-content"></div>
+    </div>
+  </div>
+
+  <!-- 右クリックコンテキストメニュー -->
+  <div class="context-menu" id="context-menu" style="display:none;">
+    <ul>
+      <li data-action="view">ファイル内容を表示</li>
+      <li data-action="edit-file">✏ 直接編集</li>
+      <li data-action="regenerate">このファイルを再生成</li>
+      <li data-action="explain-file">このファイルを説明</li>
+    </ul>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/marked.min.js') }}"></script>
+  <script>
+    if (typeof marked !== "undefined") {
+      marked.use({ breaks: true, gfm: true });
+    }
+  </script>
+  <script src="{{ url_for('static', filename='js/stream.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/filetree.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/chat.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

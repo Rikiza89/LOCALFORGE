@@ -1,0 +1,741 @@
+"""
+生成サービス — ファイル生成オーケストレーターの責務を担う。
+プランからファイルを順次生成・書き込み・コミットする。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Generator, List, Optional, Tuple
+
+from localforge.application.context_service import ContextService
+from localforge.domain.exceptions import PlanParseError
+from localforge.domain.models import GenerationLogEntry, GenerationPlan, PlannedFile
+from localforge.infrastructure.filesystem_adapter import FileSystemAdapter
+from localforge.infrastructure.git_adapter import GitAdapter
+from localforge.infrastructure.index_adapter import IndexAdapter
+from localforge.infrastructure.ollama_client import OllamaClient
+
+logger = logging.getLogger(__name__)
+
+_LOCALFORGE_DIR = ".localforge"
+# 生成キャンセルフラグ
+_cancel_flag: bool = False
+
+
+def request_cancel() -> None:
+    """生成キャンセルを要求する（グローバルフラグを設定）。"""
+    global _cancel_flag
+    _cancel_flag = True
+    logger.info("生成キャンセルが要求されました")
+
+
+def reset_cancel() -> None:
+    """キャンセルフラグをリセットする。"""
+    global _cancel_flag
+    _cancel_flag = False
+
+
+class GenerationService:
+    """
+    プロジェクトファイルのAI生成を担当するサービスクラス。
+    プラン生成・承認・ファイル逐次生成・コミットを管理する。
+    """
+
+    def __init__(
+        self,
+        fs: FileSystemAdapter,
+        git: GitAdapter,
+        index_adapter: IndexAdapter,
+        llm: OllamaClient,
+        context: ContextService,
+    ) -> None:
+        """
+        GenerationServiceを初期化する。
+
+        Args:
+            fs: ファイルシステムアダプター
+            git: gitアダプター
+            index_adapter: インデックスアダプター
+            llm: OllamaクライアントLLMバックエンド
+            context: コンテキストサービス
+        """
+        self._fs = fs
+        self._git = git
+        self._index_adapter = index_adapter
+        self._llm = llm
+        self._context = context
+
+    def stream_plan(
+        self,
+        root: Path,
+        model: str,
+        user_prompt: str,
+        folder_name: str,
+        file_tree_text: str,
+        context_md: str,
+        git_log: str,
+        file_summaries: Optional[List[tuple[str, str]]] = None,
+    ) -> Generator[dict, None, None]:
+        """
+        ユーザープロンプトからプロジェクト生成プランをストリーミング生成する。
+        既存プロジェクトのRAGサマリーがあれば渡すことでコンテキスト精度が上がる。
+
+        Args:
+            root: プロジェクトルート
+            model: 使用するOllamaモデル名
+            user_prompt: ユーザーの自然言語プロンプト
+            folder_name: プロジェクトフォルダ名
+            file_tree_text: ファイルツリーのテキスト表現
+            context_md: context.mdの内容
+            git_log: gitログテキスト
+            file_summaries: RAGで選出した既存ファイルサマリーのリスト（任意）
+
+        Yields:
+            SSEペイロード辞書（token, done, error）
+        """
+        reset_cancel()
+        prompt = self._context.build_plan_prompt(
+            user_prompt=user_prompt,
+            folder_name=folder_name,
+            file_tree_text=file_tree_text,
+            context_md=context_md,
+            git_log=git_log,
+            file_summaries=file_summaries,
+        )
+
+        start_time = time.time()
+        try:
+            for token in self._llm.stream_completion(model, prompt):
+                if _cancel_flag:
+                    yield {"error": "キャンセルされました"}
+                    return
+                yield {"token": token}
+        except Exception as exc:
+            logger.error("プラン生成エラー: %s", exc)
+            yield {"error": str(exc)}
+            return
+
+        elapsed = (time.time() - start_time) * 1000
+        log_entry = GenerationLogEntry(
+            mode="generate",
+            model=model,
+            operation="plan",
+            response_time_ms=elapsed,
+        )
+        log_path = root / _LOCALFORGE_DIR / "generation_log.jsonl"
+        self._index_adapter.append_log_entry(log_path, log_entry)
+
+        yield {"done": True}
+
+    def parse_plan(self, plan_text: str) -> GenerationPlan:
+        """
+        LLMが生成したプランテキストをGenerationPlanに変換する。
+        テキスト内のJSON部分を抽出してパースする。
+
+        Args:
+            plan_text: LLMが生成したプランテキスト
+
+        Returns:
+            GenerationPlan
+
+        Raises:
+            PlanParseError: JSONパースに失敗した場合
+        """
+        # コードブロックからJSONを抽出
+        text = plan_text.strip()
+        if "```json" in text:
+            start = text.index("```json") + 7
+            end = text.index("```", start)
+            text = text[start:end].strip()
+        elif "```" in text:
+            start = text.index("```") + 3
+            end = text.index("```", start)
+            text = text[start:end].strip()
+
+        # JSON部分を探す
+        json_start = text.find("{")
+        json_end = text.rfind("}") + 1
+        if json_start >= 0 and json_end > json_start:
+            text = text[json_start:json_end]
+
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise PlanParseError(f"プランJSONのパースに失敗しました: {exc}") from exc
+
+        try:
+            return GenerationPlan(
+                project_name=data.get("project_name", "unnamed"),
+                description=data.get("description", ""),
+                files=[
+                    PlannedFile(
+                        path=f.get("path", ""),
+                        description=f.get("description", ""),
+                        dependencies=f.get("dependencies", []),
+                        action=f.get("action", "create"),
+                        modification_notes=f.get("modification_notes"),
+                    )
+                    for f in data.get("files", [])
+                ],
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PlanParseError(f"プランの構造が無効です: {exc}") from exc
+
+    def stream_all_files(
+        self,
+        root: Path,
+        plan: GenerationPlan,
+        model: str,
+        context_md: str,
+        start_from: Optional[int] = None,
+    ) -> Generator[dict, None, None]:
+        """
+        プランに基づいてすべてのファイルを順次生成・書き込みする。
+        生成されたファイルは即座にgitコミットされる。
+
+        Args:
+            root: プロジェクトルート
+            plan: 承認済みGenerationPlan
+            model: 使用するOllamaモデル名
+            context_md: context.mdの内容
+            start_from: 開始インデックス（再開時）
+
+        Yields:
+            SSEペイロード辞書（progress, file_written, token, done, error）
+        """
+        reset_cancel()
+        files = plan.files
+        total = len(files)
+        plan_json = plan.model_dump_json(indent=2)
+        start_idx = start_from or 0
+
+        # gitリポジトリの初期化（必要な場合）
+        if not (root / ".git").is_dir():
+            try:
+                self._git.init(root)
+            except Exception as exc:
+                logger.warning("git init失敗: %s", exc)
+
+        # .bak ファイルを git 管理対象外にする（.gitignore への追記）
+        self._ensure_bak_ignored(root)
+
+        for idx, planned_file in enumerate(files[start_idx:], start=start_idx):
+            if _cancel_flag:
+                yield {"error": "キャンセルされました"}
+                return
+
+            yield {
+                "progress": {
+                    "done": idx,
+                    "total": total,
+                    "current_file": planned_file.path,
+                }
+            }
+
+            # 依存ファイルのコンテンツを収集
+            dependency_contents: List[tuple[str, str]] = []
+            for dep_path in planned_file.dependencies:
+                dep_full = root / dep_path
+                if dep_full.exists():
+                    try:
+                        content = self._fs.read_text(dep_full)
+                        dependency_contents.append((dep_path, content))
+                    except Exception:
+                        pass
+
+            file_path = root / planned_file.path
+            is_modify = planned_file.action == "modify" and file_path.exists()
+            log_path = root / _LOCALFORGE_DIR / "generation_log.jsonl"
+            start_time = time.time()
+
+            if is_modify:
+                # ── DIFF路: SEARCH/REPLACE ブロックで差分のみ生成して適用 ──
+                operation = "edit_file"
+                log_entry = GenerationLogEntry(
+                    mode="generate", model=model, operation=operation,
+                    file_path=planned_file.path, status="pending",
+                )
+                self._index_adapter.append_log_entry(log_path, log_entry)
+
+                existing_content = self._create_backup(file_path)
+                modification_notes = planned_file.modification_notes or planned_file.description
+
+                # ファイルをチャンク分割（コンテキスト窓に収まるサイズに）
+                max_chars = self._context.max_chunk_chars()
+                chunks = self._split_into_chunks(existing_content, max_chars)
+                total_chunks = len(chunks)
+
+                all_diff_parts: List[str] = []
+                generation_error = False
+
+                for chunk_idx, chunk_content in enumerate(chunks):
+                    if _cancel_flag:
+                        yield {"error": "キャンセルされました"}
+                        return
+
+                    if total_chunks > 1:
+                        yield {"status": (
+                            f"{planned_file.path}: "
+                            f"チャンク {chunk_idx + 1}/{total_chunks} を分析中..."
+                        )}
+
+                    prompt = self._context.build_file_diff_prompt(
+                        target_file=planned_file.path,
+                        modification_notes=modification_notes,
+                        chunk_content=chunk_content,
+                        context_md=context_md,
+                        chunk_idx=chunk_idx,
+                        total_chunks=total_chunks,
+                    )
+
+                    chunk_parts: List[str] = []
+                    try:
+                        for token in self._llm.stream_completion(model, prompt):
+                            if _cancel_flag:
+                                yield {"error": "キャンセルされました"}
+                                return
+                            chunk_parts.append(token)
+                            yield {"token": token}
+                    except Exception as exc:
+                        logger.error(
+                            "diff生成エラー [%s] チャンク%d: %s",
+                            planned_file.path, chunk_idx, exc,
+                        )
+                        yield {"error": str(exc)}
+                        generation_error = True
+                        break
+
+                    all_diff_parts.append("".join(chunk_parts))
+
+                if generation_error:
+                    continue
+
+                # 全チャンクの SEARCH/REPLACE ブロックを original に適用
+                combined_diff = "\n".join(all_diff_parts)
+                modified_content, applied, failed = self._apply_search_replace_blocks(
+                    existing_content, combined_diff
+                )
+
+                elapsed = (time.time() - start_time) * 1000
+                self._update_log_status(log_path, planned_file.path, elapsed)
+
+                if applied == 0:
+                    yield {"status": (
+                        f"ℹ {planned_file.path}: 変更なし — ファイルはそのまま維持されます"
+                    )}
+                    yield {"file_written": planned_file.path}
+                    continue
+
+                if failed:
+                    yield {"status": (
+                        f"⚠ {planned_file.path}: {len(failed)}件のブロックが一致しませんでした"
+                    )}
+
+                try:
+                    self._fs.write_text(file_path, modified_content)
+                except Exception as exc:
+                    logger.error("ファイル書き込みエラー [%s]: %s", planned_file.path, exc)
+                    yield {"error": str(exc)}
+                    continue
+
+                try:
+                    self._git.commit_all(
+                        root,
+                        f"LocalForge: {planned_file.path} を編集 ({applied}件の変更)",
+                    )
+                except Exception as exc:
+                    logger.warning("git commit失敗 [%s]: %s", planned_file.path, exc)
+
+            else:
+                # ── CREATE路: ファイル全体をゼロから生成（従来通り） ──
+                operation = "generate_file"
+                log_entry = GenerationLogEntry(
+                    mode="generate", model=model, operation=operation,
+                    file_path=planned_file.path, status="pending",
+                )
+                self._index_adapter.append_log_entry(log_path, log_entry)
+
+                prompt = self._context.build_file_generation_prompt(
+                    target_file=planned_file.path,
+                    target_description=planned_file.description,
+                    context_md=context_md,
+                    plan_json=plan_json,
+                    dependency_contents=dependency_contents,
+                )
+
+                file_content_parts: List[str] = []
+                try:
+                    for token in self._llm.stream_completion(model, prompt):
+                        if _cancel_flag:
+                            yield {"error": "キャンセルされました"}
+                            return
+                        file_content_parts.append(token)
+                        yield {"token": token}
+                except Exception as exc:
+                    logger.error("ファイル生成エラー [%s]: %s", planned_file.path, exc)
+                    yield {"error": str(exc)}
+                    continue
+
+                elapsed = (time.time() - start_time) * 1000
+                file_content = "".join(file_content_parts)
+                self._update_log_status(log_path, planned_file.path, elapsed)
+
+                try:
+                    self._fs.write_text(file_path, file_content)
+                except Exception as exc:
+                    logger.error("ファイル書き込みエラー [%s]: %s", planned_file.path, exc)
+                    yield {"error": str(exc)}
+                    continue
+
+                try:
+                    self._git.commit_all(
+                        root, f"LocalForge: {planned_file.path} を生成"
+                    )
+                except Exception as exc:
+                    logger.warning("git commit失敗 [%s]: %s", planned_file.path, exc)
+
+                yield {"file_written": planned_file.path}
+
+        yield {
+            "progress": {
+                "done": total,
+                "total": total,
+                "current_file": "完了",
+            }
+        }
+        yield {"done": True}
+
+    def stream_regenerate_file(
+        self,
+        root: Path,
+        plan: GenerationPlan,
+        model: str,
+        context_md: str,
+        file_path: str,
+    ) -> Generator[dict, None, None]:
+        """
+        単一ファイルを再生成してSSEでストリーミングする。
+
+        Args:
+            root: プロジェクトルート
+            plan: 生成プラン
+            model: 使用するモデル名
+            context_md: context.mdの内容
+            file_path: 再生成するファイルの相対パス
+
+        Yields:
+            SSEペイロード辞書
+        """
+        reset_cancel()
+        planned_file = next(
+            (f for f in plan.files if f.path == file_path), None
+        )
+        if not planned_file:
+            yield {"error": f"プランにファイルが見つかりません: {file_path}"}
+            return
+
+        # 依存ファイルのコンテンツを収集
+        dependency_contents: List[tuple[str, str]] = []
+        for dep_path in planned_file.dependencies:
+            dep_full = root / dep_path
+            if dep_full.exists():
+                try:
+                    content = self._fs.read_text(dep_full)
+                    dependency_contents.append((dep_path, content))
+                except Exception:
+                    pass
+
+        full_path = root / planned_file.path
+        is_modify = planned_file.action == "modify" and full_path.exists()
+
+        if is_modify:
+            self._ensure_bak_ignored(root)
+            existing_content = self._create_backup(full_path)
+            modification_notes = planned_file.modification_notes or planned_file.description
+            context_md_val = context_md
+
+            max_chars = self._context.max_chunk_chars()
+            chunks = self._split_into_chunks(existing_content, max_chars)
+            total_chunks = len(chunks)
+            all_diff_parts: List[str] = []
+
+            for chunk_idx, chunk_content in enumerate(chunks):
+                if _cancel_flag:
+                    yield {"error": "キャンセルされました"}
+                    return
+
+                if total_chunks > 1:
+                    yield {"status": (
+                        f"{planned_file.path}: チャンク {chunk_idx + 1}/{total_chunks} を分析中..."
+                    )}
+
+                prompt = self._context.build_file_diff_prompt(
+                    target_file=planned_file.path,
+                    modification_notes=modification_notes,
+                    chunk_content=chunk_content,
+                    context_md=context_md_val,
+                    chunk_idx=chunk_idx,
+                    total_chunks=total_chunks,
+                )
+
+                chunk_parts: List[str] = []
+                try:
+                    for token in self._llm.stream_completion(model, prompt):
+                        if _cancel_flag:
+                            yield {"error": "キャンセルされました"}
+                            return
+                        chunk_parts.append(token)
+                        yield {"token": token}
+                except Exception as exc:
+                    yield {"error": str(exc)}
+                    return
+                all_diff_parts.append("".join(chunk_parts))
+
+            combined_diff = "\n".join(all_diff_parts)
+            modified_content, applied, failed = self._apply_search_replace_blocks(
+                existing_content, combined_diff
+            )
+
+            if applied == 0:
+                yield {"status": f"ℹ {planned_file.path}: 変更なし"}
+                yield {"file_written": planned_file.path}
+                yield {"done": True}
+                return
+
+            if failed:
+                yield {"status": f"⚠ {len(failed)}件のブロックが一致しませんでした"}
+
+            try:
+                self._fs.write_text(full_path, modified_content)
+            except Exception as exc:
+                yield {"error": str(exc)}
+                return
+
+            try:
+                self._git.commit_all(
+                    root,
+                    f"LocalForge: {planned_file.path} を再編集 ({applied}件の変更)",
+                )
+            except Exception as exc:
+                logger.warning("git commit失敗 [%s]: %s", planned_file.path, exc)
+
+        else:
+            prompt = self._context.build_file_generation_prompt(
+                target_file=planned_file.path,
+                target_description=planned_file.description,
+                context_md=context_md,
+                plan_json=plan.model_dump_json(indent=2),
+                dependency_contents=dependency_contents,
+            )
+            file_content_parts: List[str] = []
+            try:
+                for token in self._llm.stream_completion(model, prompt):
+                    if _cancel_flag:
+                        yield {"error": "キャンセルされました"}
+                        return
+                    file_content_parts.append(token)
+                    yield {"token": token}
+            except Exception as exc:
+                yield {"error": str(exc)}
+                return
+
+            file_content = "".join(file_content_parts)
+            try:
+                self._fs.write_text(full_path, file_content)
+            except Exception as exc:
+                yield {"error": str(exc)}
+                return
+
+            try:
+                self._git.commit_all(root, f"LocalForge: {planned_file.path} を再生成")
+            except Exception as exc:
+                logger.warning("git commit失敗 [%s]: %s", planned_file.path, exc)
+
+        yield {"file_written": planned_file.path}
+        yield {"done": True}
+
+    def _split_into_chunks(self, content: str, max_chars: int) -> List[str]:
+        """
+        コードをチャンクに分割する。
+        空行・トップレベルのdef/class/function宣言を優先的な分割点として使い、
+        論理的なまとまりが壊れにくいようにする。
+
+        Args:
+            content: 分割するコード全文
+            max_chars: 1チャンクの最大文字数
+
+        Returns:
+            チャンク文字列のリスト
+        """
+        if len(content) <= max_chars:
+            return [content]
+
+        lines = content.split("\n")
+        chunks: List[str] = []
+        current: List[str] = []
+        current_len = 0
+
+        # トップレベル境界パターン（インデントなし）
+        _boundary = re.compile(
+            r"^(def |class |async def |function |export |module\.exports)"
+        )
+
+        for line in lines:
+            line_len = len(line) + 1  # +1 for newline
+            if current_len + line_len > max_chars and current:
+                # 好ましい分割点: 直前の空行またはトップレベル宣言
+                split_at = len(current)
+                for i in range(len(current) - 1, max(0, len(current) - 30), -1):
+                    if current[i].strip() == "" or _boundary.match(current[i]):
+                        split_at = i
+                        break
+                chunks.append("\n".join(current[:split_at]))
+                current = current[split_at:]
+                current_len = sum(len(l) + 1 for l in current)
+
+            current.append(line)
+            current_len += line_len
+
+        if current:
+            chunks.append("\n".join(current))
+
+        return [c for c in chunks if c.strip()]
+
+    def _apply_search_replace_blocks(
+        self,
+        original: str,
+        llm_output: str,
+    ) -> Tuple[str, int, List[str]]:
+        """
+        LLM出力からSEARCH/REPLACEブロックを抽出してoriginalに適用する。
+        <<<<<<< SEARCH / ======= / >>>>>>> REPLACE 形式（記号数は3以上で許容）。
+
+        Returns:
+            (modified_content, applied_count, list_of_unmatched_search_snippets)
+        """
+        pattern = re.compile(
+            r"<{3,}[ \t]*SEARCH[ \t]*\r?\n(.*?)\r?\n={5,}[ \t]*\r?\n(.*?)\r?\n>{3,}[ \t]*REPLACE",
+            re.DOTALL,
+        )
+
+        result = original
+        applied = 0
+        failed: List[str] = []
+
+        for match in pattern.finditer(llm_output):
+            search_text = match.group(1)
+            replace_text = match.group(2)
+
+            # 1) 完全一致
+            if search_text in result:
+                result = result.replace(search_text, replace_text, 1)
+                applied += 1
+                continue
+
+            # 2) 改行コード正規化
+            norm_result = result.replace("\r\n", "\n").replace("\r", "\n")
+            norm_search = search_text.replace("\r\n", "\n").replace("\r", "\n")
+            if norm_search in norm_result:
+                result = norm_result.replace(norm_search, replace_text, 1)
+                applied += 1
+                continue
+
+            # 3) 行末空白を除去して再試行（LLMが行末スペースを省略する場合）
+            def rstrip_lines(s: str) -> str:
+                return "\n".join(l.rstrip() for l in s.replace("\r\n", "\n").split("\n"))
+
+            stripped_result = rstrip_lines(norm_result)
+            stripped_search = rstrip_lines(norm_search)
+
+            if stripped_search in stripped_result:
+                pos = stripped_result.find(stripped_search)
+                line_start = stripped_result[:pos].count("\n")
+                search_line_count = stripped_search.count("\n") + 1
+                result_lines = norm_result.split("\n")
+                replace_lines = replace_text.replace("\r\n", "\n").split("\n")
+                result_lines[line_start : line_start + search_line_count] = replace_lines
+                result = "\n".join(result_lines)
+                applied += 1
+                continue
+
+            failed.append(search_text[:120])
+            logger.warning(
+                "SEARCH/REPLACE: 一致するコードが見つかりません: %s...", search_text[:80]
+            )
+
+        return result, applied, failed
+
+    def _ensure_bak_ignored(self, root: Path) -> None:
+        """
+        .gitignore に *.bak エントリがなければ追記して、
+        バックアップファイルが誤ってgit管理されないようにする。
+        """
+        gitignore = root / ".gitignore"
+        try:
+            existing = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
+            if "*.bak" not in existing:
+                with gitignore.open("a", encoding="utf-8") as fh:
+                    fh.write("\n# LocalForge バックアップファイル\n*.bak\n")
+        except Exception as exc:
+            logger.warning(".gitignore への *.bak 追記失敗: %s", exc)
+
+    def _create_backup(self, file_path: Path) -> str:
+        """
+        ファイルを編集前に .bak ファイルとしてバックアップし、
+        既存コンテンツを返す。ファイルが存在しない場合は空文字列を返す。
+
+        Args:
+            file_path: バックアップするファイルのフルパス
+
+        Returns:
+            既存ファイルの内容（存在しない場合は空文字列）
+        """
+        if not file_path.exists():
+            return ""
+        try:
+            existing = self._fs.read_text(file_path)
+            backup_path = file_path.with_suffix(file_path.suffix + ".bak")
+            self._fs.write_text(backup_path, existing)
+            logger.info("バックアップ作成: %s", backup_path)
+            return existing
+        except Exception as exc:
+            logger.warning("バックアップ作成失敗 [%s]: %s", file_path, exc)
+            return ""
+
+    def _update_log_status(
+        self, log_path: Path, file_path: str, elapsed_ms: float
+    ) -> None:
+        """
+        generation_log.jsonl内の特定ファイルの最新エントリを完了状態に更新する内部メソッド。
+
+        Args:
+            log_path: ログファイルパス
+            file_path: 対象ファイルパス
+            elapsed_ms: 処理時間（ミリ秒）
+        """
+        if not log_path.exists():
+            return
+
+        entries = self._index_adapter.load_log_entries(log_path)
+        updated = []
+        last_updated = False
+
+        # 後ろから検索して最新のpendingエントリを更新
+        for e in reversed(entries):
+            if not last_updated and e.file_path == file_path and e.status == "pending":
+                e.status = "completed"
+                e.response_time_ms = elapsed_ms
+                last_updated = True
+            updated.append(e)
+
+        updated.reverse()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("w", encoding="utf-8") as fh:
+            for e in updated:
+                fh.write(e.model_dump_json() + "\n")
